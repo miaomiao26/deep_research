@@ -60,9 +60,22 @@ class RAGSystem:
             port=self.config.milvus_port,
         )
 
-    def search(self, query: str, k: int = 3) -> str:
+    @staticmethod
+    def _escape_expr_value(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
+    @classmethod
+    def _metadata_expr(cls, tenant_id: str | None = None, user_id: str | None = None) -> str | None:
+        parts = []
+        if tenant_id:
+            parts.append(f'tenant_id == "{cls._escape_expr_value(tenant_id)}"')
+        if user_id:
+            parts.append(f'user_id == "{cls._escape_expr_value(user_id)}"')
+        return " && ".join(parts) if parts else None
+
+    def search(self, query: str, k: int = 3, tenant_id: str | None = None, user_id: str | None = None) -> str:
         try:
-            records = self.search_records(query, k=k)
+            records = self.search_records(query, k=k, tenant_id=tenant_id, user_id=user_id)
             if not records:
                 return "未找到相关信息。"
             lines: list[str] = ["检索到的相关信息："]
@@ -74,10 +87,23 @@ class RAGSystem:
             logger.error("本地知识库检索失败: %s", exc)
             return f"检索过程中发生错误: {str(exc)}"
 
-    def search_records(self, query: str, k: int = 5) -> list[dict]:
+    def search_records(
+        self,
+        query: str,
+        k: int = 5,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+    ) -> list[dict]:
         if not utility.has_collection(self.config.collection_name):
             return []
-        docs = self.vectorstore.similarity_search(query, k=k)
+        expr = self._metadata_expr(tenant_id=tenant_id, user_id=user_id)
+        try:
+            docs = self.vectorstore.similarity_search(query, k=k, expr=expr)
+        except Exception:
+            if expr:
+                logger.exception("Milvus filtered search failed | collection=%s | expr=%s", self.config.collection_name, expr)
+                return []
+            raise
         records: list[dict] = []
         for idx, doc in enumerate(docs, 1):
             metadata = doc.metadata or {}
@@ -96,6 +122,29 @@ class RAGSystem:
                 }
             )
         return records
+
+    def content_hash_exists(
+        self,
+        content_sha256: str,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+    ) -> bool:
+        if not content_sha256 or not utility.has_collection(self.config.collection_name):
+            return False
+        parts = [f'content_sha256 == "{self._escape_expr_value(content_sha256)}"']
+        scope_expr = self._metadata_expr(tenant_id=tenant_id, user_id=user_id)
+        if scope_expr:
+            parts.append(scope_expr)
+        expr = " && ".join(parts)
+        try:
+            collection = getattr(self.vectorstore, "col", None) or getattr(self.vectorstore, "_collection", None)
+            if collection is None:
+                return False
+            rows = collection.query(expr=expr, output_fields=["content_sha256"], limit=1)
+            return bool(rows)
+        except Exception:
+            logger.exception("Milvus duplicate hash check failed | collection=%s | expr=%s", self.config.collection_name, expr)
+            return False
 
     def add_documents(self, documents: list[Document]) -> int:
         self.vectorstore.add_documents(documents)

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import sys
 import unittest
 from pathlib import Path
@@ -23,10 +24,14 @@ class FakeUploadFile:
 class FakeRAG:
     def __init__(self):
         self.calls = []
+        self.duplicate_hashes = set()
 
     def ingest_text(self, text: str, source: str, metadata: dict | None = None) -> int:
         self.calls.append({"text": text, "source": source, "metadata": metadata or {}})
         return 2
+
+    def content_hash_exists(self, content_sha256: str, tenant_id: str | None = None, user_id: str | None = None) -> bool:
+        return content_sha256 in self.duplicate_hashes
 
 
 class TestableKnowledgeService(KnowledgeService):
@@ -36,6 +41,9 @@ class TestableKnowledgeService(KnowledgeService):
 
     def _ensure_rag(self):
         return self.rag
+
+    def _estimate_chunks(self, text: str) -> int:
+        return 1
 
 
 class KnowledgeServiceTest(unittest.TestCase):
@@ -57,6 +65,8 @@ class KnowledgeServiceTest(unittest.TestCase):
         self.assertEqual(rag.calls[0]["source"], "notes.txt")
         self.assertEqual(rag.calls[0]["metadata"]["original_filename"], "notes.txt")
         self.assertEqual(rag.calls[0]["metadata"]["tenant_id"], "tenant-a")
+        self.assertEqual(rag.calls[0]["metadata"]["content_sha256"], hashlib.sha256(b"hello rag").hexdigest())
+        self.assertEqual(response.files[0].content_sha256, hashlib.sha256(b"hello rag").hexdigest())
 
     def test_upload_md_success(self):
         rag = FakeRAG()
@@ -85,6 +95,19 @@ class KnowledgeServiceTest(unittest.TestCase):
         self.assertEqual(response.success_count, 0)
         self.assertFalse(response.files[0].ok)
         self.assertIn("为空", response.files[0].error or "")
+
+    def test_preflight_estimates_chunks_without_ingesting(self):
+        rag = FakeRAG()
+        service = TestableKnowledgeService(rag)
+
+        response = asyncio.run(service.preflight_files([FakeUploadFile("notes.txt", b"hello rag")]))
+
+        self.assertEqual(response.file_count, 1)
+        self.assertEqual(response.accepted_count, 1)
+        self.assertEqual(response.rejected_count, 0)
+        self.assertEqual(response.files[0].content_sha256, hashlib.sha256(b"hello rag").hexdigest())
+        self.assertGreaterEqual(response.files[0].estimated_chunks, 1)
+        self.assertEqual(rag.calls, [])
 
 
 if __name__ == "__main__":

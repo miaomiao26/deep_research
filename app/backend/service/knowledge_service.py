@@ -1,10 +1,18 @@
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 from threading import Lock
 
 from fastapi import UploadFile
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from backend.schemas import KnowledgeFileResult, KnowledgeStatusResponse, KnowledgeUploadResponse
+from backend.schemas import (
+    KnowledgeFileResult,
+    KnowledgePreflightFileResult,
+    KnowledgePreflightResponse,
+    KnowledgeStatusResponse,
+    KnowledgeUploadResponse,
+)
 from mult_agents.config import AppConfig
 from mult_agents.rag import RAGConfig, RAGSystem
 from mult_agents.tools import get_rag_system, init_rag_system
@@ -79,7 +87,7 @@ class KnowledgeService:
             if isinstance(prepared, KnowledgeFileResult):
                 results.append(prepared)
                 continue
-            filename, text = prepared
+            filename, text, content_sha256 = prepared
             if rag is None:
                 try:
                     rag = self._ensure_rag()
@@ -92,7 +100,16 @@ class KnowledgeService:
                         )
                     )
                     continue
-            results.append(self._ingest_text(rag, filename, text, tenant_id=tenant_id, user_id=user_id))
+            results.append(
+                self._ingest_text(
+                    rag,
+                    filename,
+                    text,
+                    content_sha256=content_sha256,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                )
+            )
 
         success_count = sum(1 for item in results if item.ok)
         total_chunks = sum(item.chunks for item in results)
@@ -104,7 +121,62 @@ class KnowledgeService:
             files=results,
         )
 
-    async def _prepare_upload(self, file: UploadFile) -> tuple[str, str] | KnowledgeFileResult:
+    async def preflight_files(
+        self,
+        files: list[UploadFile],
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        check_duplicates: bool = True,
+    ) -> KnowledgePreflightResponse:
+        rag = get_rag_system() if check_duplicates else None
+        results: list[KnowledgePreflightFileResult] = []
+        for file in files:
+            prepared = await self._prepare_upload(file)
+            if isinstance(prepared, KnowledgeFileResult):
+                results.append(
+                    KnowledgePreflightFileResult(
+                        filename=prepared.filename,
+                        ok=False,
+                        error=prepared.error,
+                    )
+                )
+                continue
+
+            filename, text, content_sha256 = prepared
+            duplicate: bool | None = None
+            duplicate_check = "not_initialized"
+            if rag is not None:
+                try:
+                    duplicate = rag.content_hash_exists(
+                        content_sha256,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                    )
+                    duplicate_check = "checked"
+                except Exception as exc:
+                    duplicate_check = f"failed: {exc}"
+            results.append(
+                KnowledgePreflightFileResult(
+                    filename=filename,
+                    ok=True,
+                    size_bytes=len(text.encode("utf-8")),
+                    estimated_chunks=self._estimate_chunks(text),
+                    content_sha256=content_sha256,
+                    duplicate=duplicate,
+                    duplicate_check=duplicate_check,
+                )
+            )
+
+        accepted_count = sum(1 for item in results if item.ok)
+        return KnowledgePreflightResponse(
+            file_count=len(files),
+            accepted_count=accepted_count,
+            rejected_count=len(results) - accepted_count,
+            estimated_total_chunks=sum(item.estimated_chunks for item in results),
+            files=results,
+        )
+
+    async def _prepare_upload(self, file: UploadFile) -> tuple[str, str, str] | KnowledgeFileResult:
         filename = Path(file.filename or "unknown").name
         extension = Path(filename).suffix.lower()
         if extension not in SUPPORTED_EXTENSIONS:
@@ -122,18 +194,31 @@ class KnowledgeService:
             return KnowledgeFileResult(filename=filename, ok=False, error="文件必须使用 UTF-8 编码")
         if not text.strip():
             return KnowledgeFileResult(filename=filename, ok=False, error="文件内容为空")
-        return filename, text
+        content_sha256 = hashlib.sha256(content).hexdigest()
+        return filename, text, content_sha256
+
+    def _estimate_chunks(self, text: str) -> int:
+        config = self._rag_config or self._build_rag_config(self._load_config())
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=config.chunk_size,
+            chunk_overlap=config.chunk_overlap,
+            length_function=len,
+            separators=["\n\n", "\n", "。", "；", "，", "、", " ", ""],
+        )
+        return len(splitter.split_text(text))
 
     def _ingest_text(
         self,
         rag: RAGSystem,
         filename: str,
         text: str,
+        content_sha256: str,
         tenant_id: str | None,
         user_id: str | None,
     ) -> KnowledgeFileResult:
         metadata = {
             "original_filename": filename,
+            "content_sha256": content_sha256,
             "tenant_id": tenant_id or "",
             "user_id": user_id or "",
             "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -143,4 +228,4 @@ class KnowledgeService:
         except Exception as exc:
             return KnowledgeFileResult(filename=filename, ok=False, error=f"入库失败: {exc}")
 
-        return KnowledgeFileResult(filename=filename, ok=True, chunks=chunks, source=filename)
+        return KnowledgeFileResult(filename=filename, ok=True, chunks=chunks, source=filename, content_sha256=content_sha256)

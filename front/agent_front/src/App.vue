@@ -31,6 +31,25 @@ type KnowledgeUploadResponse = {
   files: KnowledgeFileResult[]
 }
 
+type KnowledgePreflightFileResult = {
+  filename: string
+  ok: boolean
+  size_bytes: number
+  estimated_chunks: number
+  content_sha256?: string | null
+  duplicate?: boolean | null
+  duplicate_check: string
+  error?: string | null
+}
+
+type KnowledgePreflightResponse = {
+  file_count: number
+  accepted_count: number
+  rejected_count: number
+  estimated_total_chunks: number
+  files: KnowledgePreflightFileResult[]
+}
+
 type KnowledgeStatusResponse = {
   initialized: boolean
   collection_name: string
@@ -96,6 +115,7 @@ const routeMessage = ref('')
 const timeline = ref<TimelineItem[]>([])
 const selectedFiles = ref<File[]>([])
 const uploadResult = ref<KnowledgeUploadResponse | null>(null)
+const preflightResult = ref<KnowledgePreflightResponse | null>(null)
 const knowledgeStatus = ref<KnowledgeStatusResponse | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const reportRef = ref<HTMLElement | null>(null)
@@ -215,15 +235,38 @@ const onFileChange = (event: Event) => {
   selectedFiles.value = Array.from(input.files || [])
   uploadMessage.value = ''
   uploadResult.value = null
+  preflightResult.value = null
 }
 
 const clearSelectedFiles = () => {
   selectedFiles.value = []
   uploadResult.value = null
+  preflightResult.value = null
   uploadMessage.value = ''
   if (fileInputRef.value) {
     fileInputRef.value.value = ''
   }
+}
+
+const buildKnowledgeFormData = () => {
+  const formData = new FormData()
+  for (const file of selectedFiles.value) {
+    formData.append('files', file)
+  }
+  formData.append('tenant_id', tenantId.value.trim() || 'default_tenant')
+  formData.append('user_id', userId.value.trim() || 'default_user')
+  return formData
+}
+
+const preflightKnowledgeFiles = async (): Promise<KnowledgePreflightResponse> => {
+  const response = await fetch('/api/v1/knowledge/preflight', {
+    method: 'POST',
+    body: buildKnowledgeFormData(),
+  })
+  if (!response.ok) {
+    throw new Error((await response.text()) || `预检失败：${response.status}`)
+  }
+  return (await response.json()) as KnowledgePreflightResponse
 }
 
 const uploadKnowledgeFiles = async () => {
@@ -231,18 +274,26 @@ const uploadKnowledgeFiles = async () => {
   uploadLoading.value = true
   uploadMessage.value = ''
   uploadResult.value = null
-
-  const formData = new FormData()
-  for (const file of selectedFiles.value) {
-    formData.append('files', file)
-  }
-  formData.append('tenant_id', tenantId.value.trim() || 'default_tenant')
-  formData.append('user_id', userId.value.trim() || 'default_user')
+  preflightResult.value = null
 
   try {
+    const preflight = await preflightKnowledgeFiles()
+    preflightResult.value = preflight
+    if (preflight.rejected_count > 0) {
+      uploadMessage.value = '预检未通过，请查看文件错误后再入库。'
+      return
+    }
+    const duplicateCount = preflight.files.filter((item) => item.duplicate).length
+    const confirmMessage = duplicateCount
+      ? `预检通过，预计写入 ${preflight.estimated_total_chunks} 个片段，其中 ${duplicateCount} 个文件可能已存在。确认继续入库？`
+      : `预检通过，预计写入 ${preflight.estimated_total_chunks} 个片段。确认入库？`
+    if (!window.confirm(confirmMessage)) {
+      uploadMessage.value = '已取消入库。'
+      return
+    }
     const response = await fetch('/api/v1/knowledge/upload', {
       method: 'POST',
-      body: formData,
+      body: buildKnowledgeFormData(),
     })
     if (!response.ok) {
       throw new Error((await response.text()) || `上传失败：${response.status}`)
@@ -383,6 +434,18 @@ onMounted(loadKnowledgeStatus)
           Chunk {{ knowledgeStatus.chunk_size }}/{{ knowledgeStatus.chunk_overlap }} · 单文件 {{ knowledgeStatus.max_file_size_mb }}MB
         </p>
         <p v-if="uploadMessage" class="upload-message">{{ uploadMessage }}</p>
+        <div v-if="preflightResult" class="upload-result">
+          <article v-for="item in preflightResult.files" :key="`${item.filename}-preflight`" :class="{ failed: !item.ok }">
+            <strong>{{ item.filename }}</strong>
+            <span>
+              {{
+                item.ok
+                  ? `预检 ${item.estimated_chunks} chunks${item.duplicate ? '，可能重复' : ''}`
+                  : item.error
+              }}
+            </span>
+          </article>
+        </div>
         <div v-if="uploadResult" class="upload-result">
           <article v-for="item in uploadResult.files" :key="item.filename" :class="{ failed: !item.ok }">
             <strong>{{ item.filename }}</strong>

@@ -33,11 +33,16 @@ def get_rag_system() -> Optional[RAGSystem]:
     return _RAG_SYSTEM
 
 
-def search_knowledge_base_records(query: str, limit: int = 5) -> list[dict]:
+def search_knowledge_base_records(
+    query: str,
+    limit: int = 5,
+    tenant_id: str | None = None,
+    user_id: str | None = None,
+) -> list[dict]:
     if _RAG_SYSTEM is None:
         return []
     try:
-        return _RAG_SYSTEM.search_records(query, k=limit)
+        return _RAG_SYSTEM.search_records(query, k=limit, tenant_id=tenant_id, user_id=user_id)
     except Exception:
         return []
 
