@@ -227,21 +227,6 @@ cd front\agent_front
 npm run build
 ```
 
-## 简历描述
-
-可以这样概括：
-
-> 基于 FastAPI、LangGraph、LangChain、Vue 和 Milvus 实现 DeepResearch 多 Agent 调研系统，支持意图识别、任务规划、联网搜索、本地 RAG 检索、证据评估、反思补搜、记忆增强和 Markdown 报告生成；通过 SSE 实现调研过程流式返回，并设计本地知识库预检、重复文件检测和 Milvus 状态排障流程。
-
-面试可以重点讲：
-
-- 为什么将调研流程拆成多个 Agent 节点，而不是一次性调用大模型。
-- LangGraph 中状态如何在 planner、search、judge、analyst、writer 之间流转。
-- Web Search 和本地 RAG 的结果如何合并、过滤和引用。
-- 如何通过来源 ID 降低报告编造引用的风险。
-- 如何定位 Milvus collection `Loading 0%`，以及为什么重建 collection 是更合理的处理方式。
-- 前端如何通过 SSE 展示 Agent 执行过程，降低长任务等待的不确定性。
-
 ## 后续改进
 
 - 增强知识库状态接口，返回 collection 是否存在、实体数、load state、loading progress、索引状态和最近错误。
